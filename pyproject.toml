@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tinylm"
+version = "0.1.0"
+description = "A character-level GPT-style language model on Tiny Shakespeare: train, evaluate, calibrate, export."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.2",
+    "matplotlib>=3.7",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+markers = [
+    "slow: trains on the real dataset (deselect with -m 'not slow')",
+]
+filterwarnings = [
+    # TorchScript is deprecated upstream and says so on every torch.jit.script /
+    # torch.jit.load call. The export step keeps it on purpose, so the test
+    # suite silences exactly that message and nothing else.
+    "ignore:.torch\\.jit\\.[a-z_]+. is deprecated:FutureWarning",
+]

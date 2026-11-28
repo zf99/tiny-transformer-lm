@@ -1,0 +1,15 @@
+# environment
+.venv/
+
+# python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# downloaded dataset and training outputs (both are reproducible)
+data/
+runs/
+
+# macOS
+.DS_Store
