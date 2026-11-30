@@ -4,10 +4,6 @@ A character-level GPT-style language model on Tiny Shakespeare, taken through th
 whole loop of a small ML project: **train → evaluate → calibrate → export**.
 Plain PyTorch only: no Lightning, Hydra, wandb or Hugging Face.
 
-> **Status: scaffold.** `src/tinylm/model.py` is still stubs, so the pipeline does
-> not run yet and the numbers below are placeholders. Delete this note once the
-> model is implemented and the tables are filled in.
-
 ## What it is
 
 | Stage | What happens | Code |
@@ -144,41 +140,43 @@ neither.
 
 ## Results
 
-Placeholders: run `make all` (and `make train eval MODEL=bigram` for the bigram
-row), then fill each cell from the file and field named in the last column.
+From `make all` and `make train eval MODEL=bigram` on a CPU, seed 1337; each
+cell comes from the file and field named in the last column.
 
 Negative log-likelihood in nats per character, lower is better. A uniform guess
 over 65 characters scores ln 65 = 4.174.
 
 | Model | Val NLL | Test NLL | Val top-1 | Test top-1 | Source |
 |---|---|---|---|---|---|
-| Unigram counts (add-1) | TBD | TBD | n/a | n/a | `runs/baselines.json`: `unigram.val_nll`, `unigram.test_nll` |
-| Bigram counts (add-1) | TBD | TBD | n/a | n/a | `runs/baselines.json`: `bigram.val_nll`, `bigram.test_nll` |
-| BigramLM, trained | TBD | TBD | TBD | TBD | `runs/bigram/metrics.json`: `val.nll`, `test.nll`, `val.accuracy`, `test.accuracy` |
-| GPT (TBD parameters: `n_params`) | TBD | TBD | TBD | TBD | `runs/gpt/metrics.json`: `val.nll`, `test.nll`, `val.accuracy`, `test.accuracy` |
-| GPT without causal mask (leak demo, 500 steps) | TBD | n/a | n/a | n/a | `runs/leak/metrics.json`: `val.nll` |
+| Unigram counts (add-1) | 3.307 | 3.348 | n/a | n/a | `runs/baselines.json`: `unigram.val_nll`, `unigram.test_nll` |
+| Bigram counts (add-1) | 2.496 | 2.503 | n/a | n/a | `runs/baselines.json`: `bigram.val_nll`, `bigram.test_nll` |
+| BigramLM, trained | 2.501 | 2.505 | 26.0% | 26.4% | `runs/bigram/metrics.json`: `val.nll`, `test.nll`, `val.accuracy`, `test.accuracy` |
+| GPT (818,241 parameters: `n_params`) | **1.563** | **1.813** | 53.2% | 49.2% | `runs/gpt/metrics.json`: `val.nll`, `test.nll`, `val.accuracy`, `test.accuracy` |
+| GPT without causal mask (leak demo, 500 steps) | 0.045 | n/a | n/a | n/a | `runs/leak/metrics.json`: `val.nll` |
 
 Calibration of the GPT on the test split. The temperature is fitted on
 validation only. Source: `calibration` in `runs/gpt/metrics.json`.
 
 | | Temperature | Test NLL | Test ECE (15 bins) | Test top-1 |
 |---|---|---|---|---|
-| As trained | 1 | TBD (`test.nll_before`) | TBD (`test.ece_before`) | TBD (`test.accuracy`) |
-| Temperature-scaled | TBD (`temperature`) | TBD (`test.nll_after`) | TBD (`test.ece_after`) | unchanged (`argmax_unchanged`) |
+| As trained | 1 | 1.813 (`test.nll_before`) | 0.0722 (`test.ece_before`) | 49.2% (`test.accuracy`) |
+| Temperature-scaled | 1.132 (`temperature`) | 1.777 (`test.nll_after`) | **0.0373** (`test.ece_after`) | unchanged (`argmax_unchanged`) |
 
-Reliability diagram: `runs/gpt/reliability.png`. The `runs/` folder is not
-tracked by git, so copy the image somewhere tracked to show it here.
+Reliability diagram (top-1, test split, before and after scaling):
+
+![Reliability diagram](assets/reliability.png)
 
 How the splits differ. Source: `data_report` in `runs/baselines.json`.
 
 | Split | Word tokens never seen in train | Most frequent speakers |
 |---|---|---|
-| train | 0% | TBD (`train.top_speakers`) |
-| val | TBD (`val.unseen_word_share`) | TBD (`val.top_speakers`) |
-| test | TBD (`test.unseen_word_share`) | TBD (`test.top_speakers`) |
+| train | 0% | GLOUCESTER, ROMEO, MENENIUS, CORIOLANUS |
+| val | 5.6% | DUKE VINCENTIO, ISABELLA, LUCIO, Provost |
+| test | 9.9% | PETRUCHIO, KATHARINA, TRANIO, PROSPERO |
 
-TorchScript export: parity with the eager model TBD (output of `make export`;
-`export.max_abs_diff_scripted_vs_eager` in `runs/gpt/metrics.json`).
+TorchScript export: max absolute difference between the scripted and the eager
+model over the parity cases is 0.0
+(`export.max_abs_diff_scripted_vs_eager` in `runs/gpt/metrics.json`).
 
 ## What I learned
 

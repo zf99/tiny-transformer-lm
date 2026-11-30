@@ -1,8 +1,7 @@
 """Model code for tinylm. Hand-written by the repository author.
 
-This file is intentionally a set of stubs: every function and method raises
-NotImplementedError until it is implemented. The docstrings state the contract;
-tests/test_model.py enforces it and defines "done".
+The docstrings state the contract; tests/test_model.py enforces it and defines
+"done".
 
 Notation
     B  batch size
@@ -31,6 +30,7 @@ Ground rules (checked by the tests)
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from torch import Tensor
 
 
@@ -48,7 +48,7 @@ def lm_loss(logits: Tensor, targets: Tensor) -> Tensor:
         differentiable with respect to `logits`. When every position scores all
         V tokens equally, the result is ln(V).
     """
-    raise NotImplementedError
+    return F.cross_entropy(logits.reshape(-1, logits.size(-1)), targets.reshape(-1))
 
 
 class BigramLM(nn.Module):
@@ -63,11 +63,13 @@ class BigramLM(nn.Module):
     """
 
     def __init__(self, vocab_size: int, d_model: int) -> None:
-        raise NotImplementedError
+        super().__init__()
+        self.token_embedding = nn.Embedding(vocab_size, d_model)
+        self.lm_head = nn.Linear(d_model, vocab_size)
 
     def forward(self, idx: Tensor) -> Tensor:
         """Map token ids [B, T] to next-token logits [B, T, V], for any T >= 1."""
-        raise NotImplementedError
+        return self.lm_head(self.token_embedding(idx))
 
 
 class CausalSelfAttention(nn.Module):
@@ -93,7 +95,19 @@ class CausalSelfAttention(nn.Module):
         dropout: float,
         causal: bool = True,
     ) -> None:
-        raise NotImplementedError
+        super().__init__()
+        if n_head <= 0 or d_model % n_head != 0:
+            raise ValueError("d_model must be divisible by a positive n_head")
+        self.n_head = n_head
+        self.head_dim = d_model // n_head
+        self.causal = causal
+        self.qkv = nn.Linear(d_model, 3 * d_model)
+        self.projection = nn.Linear(d_model, d_model)
+        self.attention_dropout = nn.Dropout(dropout)
+        self.output_dropout = nn.Dropout(dropout)
+        self.register_buffer(
+            "causal_mask", torch.ones(block_size, block_size, dtype=torch.bool).tril()
+        )
 
     def forward(self, x: Tensor) -> Tensor:
         """Map x [B, T, C] to a tensor of the same shape, for any 1 <= T <= block_size.
@@ -101,7 +115,18 @@ class CausalSelfAttention(nn.Module):
         With causal=True, output[:, t] is unaffected by any change to x[:, s]
         for s > t, and it does depend on x[:, s] for every s <= t.
         """
-        raise NotImplementedError
+        batch, length, width = x.shape
+        # Keep the sequence axis inside each head so batches never mix.
+        q, k, v = self.qkv(x).chunk(3, dim=-1)
+        q = q.reshape(batch, length, self.n_head, self.head_dim).transpose(1, 2)
+        k = k.reshape(batch, length, self.n_head, self.head_dim).transpose(1, 2)
+        v = v.reshape(batch, length, self.n_head, self.head_dim).transpose(1, 2)
+        scores = (q @ k.transpose(-2, -1)) * (self.head_dim ** -0.5)
+        if self.causal:
+            scores = scores.masked_fill(~self.causal_mask[:length, :length], float("-inf"))
+        weights = self.attention_dropout(F.softmax(scores, dim=-1))
+        out = (weights @ v).transpose(1, 2).contiguous().view(batch, length, width)
+        return self.output_dropout(self.projection(out))
 
 
 class MLP(nn.Module):
@@ -113,14 +138,20 @@ class MLP(nn.Module):
     """
 
     def __init__(self, d_model: int, dropout: float) -> None:
-        raise NotImplementedError
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(d_model, 4 * d_model),
+            nn.GELU(),
+            nn.Linear(4 * d_model, d_model),
+            nn.Dropout(dropout),
+        )
 
     def forward(self, x: Tensor) -> Tensor:
         """Map x [B, T, C] to a tensor of the same shape.
 
         Every position is transformed independently of all other positions.
         """
-        raise NotImplementedError
+        return self.net(x)
 
 
 class Block(nn.Module):
@@ -142,7 +173,11 @@ class Block(nn.Module):
         dropout: float,
         causal: bool = True,
     ) -> None:
-        raise NotImplementedError
+        super().__init__()
+        self.ln_attention = nn.LayerNorm(d_model)
+        self.attention = CausalSelfAttention(d_model, n_head, block_size, dropout, causal)
+        self.ln_mlp = nn.LayerNorm(d_model)
+        self.mlp = MLP(d_model, dropout)
 
     def forward(self, x: Tensor) -> Tensor:
         """Map x [B, T, C] to a tensor of the same shape, for any 1 <= T <= block_size.
@@ -150,7 +185,8 @@ class Block(nn.Module):
         With causal=True, output[:, t] is unaffected by any change to x[:, s]
         for s > t, and it does depend on x[:, s] for every s <= t.
         """
-        raise NotImplementedError
+        x = x + self.attention(self.ln_attention(x))
+        return x + self.mlp(self.ln_mlp(x))
 
 
 class GPT(nn.Module):
@@ -195,8 +231,27 @@ class GPT(nn.Module):
         dropout: float,
         causal: bool = True,
     ) -> None:
-        raise NotImplementedError
+        super().__init__()
+        self.token_embedding = nn.Embedding(vocab_size, d_model)
+        self.position_embedding = nn.Embedding(block_size, d_model)
+        self.embedding_dropout = nn.Dropout(dropout)
+        self.blocks = nn.Sequential(*[
+            Block(d_model, n_head, block_size, dropout, causal) for _ in range(n_layer)
+        ])
+        self.ln_final = nn.LayerNorm(d_model)
+        self.lm_head = nn.Linear(d_model, vocab_size)
+        # Small initial logits keep the initial distribution close to uniform.
+        self.apply(self._init_weights)
+
+    def _init_weights(self, module: nn.Module) -> None:
+        if isinstance(module, (nn.Linear, nn.Embedding)):
+            nn.init.normal_(module.weight, mean=0.0, std=0.02)
+            if isinstance(module, nn.Linear) and module.bias is not None:
+                nn.init.zeros_(module.bias)
 
     def forward(self, idx: Tensor) -> Tensor:
         """Map token ids [B, T] to next-token logits [B, T, V], for any 1 <= T <= block_size."""
-        raise NotImplementedError
+        positions = torch.arange(idx.size(1), device=idx.device)
+        x = self.token_embedding(idx) + self.position_embedding(positions)
+        x = self.blocks(self.embedding_dropout(x))
+        return self.lm_head(self.ln_final(x))
