@@ -15,31 +15,34 @@ Everything runs on the CPU and, unless a test says otherwise, in eval mode. One
 GPT test additionally moves the model to MPS or CUDA where such a device exists.
 
 What a green run does not show
-    These tests look at the model from outside: shapes, which inputs an output
+    Most tests look at the model from outside: shapes, which inputs an output
     may depend on, dropout, loss values, whether training works, export parity.
-    They do not look at how a module is built, so no test in this file verifies
-    the following parts of the contract. For these, compare your code with the
-    docstrings in model.py:
+    A few look at how it is built: they count parameters, or watch model.py's
+    own classes while they run. Those need Block to be built from
+    CausalSelfAttention and MLP, and GPT from Block.
 
-    * BigramLM: the width of the token embedding (`d_model`).
-    * CausalSelfAttention: that it is multi-head scaled dot-product attention
-      with `n_head` heads. The tests cover its shape, which positions an output
-      can see, dropout and the ban on ready-made attention layers, nothing else.
+    No test in this file verifies the following parts of the contract. For
+    these, compare your code with the docstrings in model.py:
+
+    * CausalSelfAttention: what a head computes. The tests cover the shape,
+      which positions an output can see, dropout, the ban on ready-made
+      attention layers and that n_head has an effect. They do not check that
+      the dot products are scaled, nor, if the weights are organised per head,
+      that every head is run.
     * MLP: that the non-linearity is GELU. The tests only require that there is
       one.
-    * Block: the LayerNorms and their placement (pre-LayerNorm), the residual
-      connections, and the order of the two sub-layers.
-    * GPT: the number of Blocks (`n_layer`), that the position embeddings are
-      learned, and the final LayerNorm.
+    * BigramLM and GPT: that the LM head is linear.
 
-    A mistake in one of these may still surface indirectly, for example in the
-    overfit test, but do not count on it.
+    Deliberately wrong models confirmed the first two points: with unscaled
+    dot products, with only one of several per-head weight sets in use, or
+    with ReLU in the MLP, every test still passes.
 
     The accelerator test is skipped on a machine without MPS or CUDA. A green
     run there says nothing about the `.to(device)` rule.
 """
 
 import math
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -140,14 +143,40 @@ def assert_dropout_only_in_train_mode(module: torch.nn.Module, x: torch.Tensor) 
     assert not same(module(x), module(x), atol=1e-6), "dropout has no effect in train mode"
 
 
+def n_trainable(module: torch.nn.Module) -> int:
+    """Number of trainable parameters."""
+    return sum(parameter.numel() for parameter in module.parameters() if parameter.requires_grad)
+
+
+def weight_shapes(module: torch.nn.Module) -> dict[str, torch.Size]:
+    """Name and shape of every parameter."""
+    return {name: parameter.shape for name, parameter in module.named_parameters()}
+
+
+def watch_forward(
+    monkeypatch: pytest.MonkeyPatch, cls: type, on_call: Callable[[torch.nn.Module, torch.Tensor], torch.Tensor]
+) -> None:
+    """Until the end of the test, pass every output of cls.forward through on_call(module, output).
+
+    The class is patched, not one instance, so every module of that class is
+    watched, whether its owner runs it as `module(x)` or as `module.forward(x)`.
+    """
+    original = cls.forward
+
+    def forward(self, *args, **kwargs):
+        return on_call(self, original(self, *args, **kwargs))
+
+    monkeypatch.setattr(cls, "forward", forward)
+
+
 def make_bigram() -> BigramLM:
     torch.manual_seed(0)
     return BigramLM(vocab_size=V, d_model=32).eval()
 
 
-def make_attention(causal: bool = True, dropout: float = 0.1) -> CausalSelfAttention:
+def make_attention(causal: bool = True, dropout: float = 0.1, n_head: int = HEADS) -> CausalSelfAttention:
     torch.manual_seed(0)
-    return CausalSelfAttention(d_model=D, n_head=HEADS, block_size=BLOCK, dropout=dropout, causal=causal).eval()
+    return CausalSelfAttention(d_model=D, n_head=n_head, block_size=BLOCK, dropout=dropout, causal=causal).eval()
 
 
 def make_mlp(dropout: float = 0.1) -> MLP:
@@ -160,10 +189,10 @@ def make_block(causal: bool = True, dropout: float = 0.1) -> Block:
     return Block(d_model=D, n_head=HEADS, block_size=BLOCK, dropout=dropout, causal=causal).eval()
 
 
-def make_gpt(causal: bool = True, dropout: float = 0.1) -> GPT:
+def make_gpt(causal: bool = True, dropout: float = 0.1, n_layer: int = 2, block_size: int = BLOCK) -> GPT:
     torch.manual_seed(0)
     return GPT(
-        vocab_size=V, d_model=D, n_head=HEADS, n_layer=2, block_size=BLOCK, dropout=dropout, causal=causal
+        vocab_size=V, d_model=D, n_head=HEADS, n_layer=n_layer, block_size=block_size, dropout=dropout, causal=causal
     ).eval()
 
 
@@ -196,6 +225,11 @@ class TestBigramLM:
         logits = make_bigram()(tokens(B, length))
         assert logits.shape == (B, length, V)
         assert logits.is_floating_point()
+
+    def test_embedding_has_width_d_model(self):
+        """Some parameter has a dimension of size d_model."""
+        model = BigramLM(vocab_size=V, d_model=24)
+        assert any(24 in parameter.shape for parameter in model.parameters())
 
     @pytest.mark.parametrize("j", [0, 8, 16])
     @torch.no_grad()
@@ -247,6 +281,21 @@ class TestCausalSelfAttention:
 
     def test_dropout_is_active_in_train_mode_only(self):
         assert_dropout_only_in_train_mode(make_attention(dropout=0.5), features(B, BLOCK, D))
+
+    @torch.no_grad()
+    def test_number_of_heads_matters(self):
+        """Given the same weights, one head and four heads do not compute the same output.
+
+        If the weights are organised per head, the two modules cannot share
+        them. The test then stops there: it has seen that n_head shapes the
+        module, but not what the heads compute.
+        """
+        four, one = scramble(make_attention(n_head=4)), make_attention(n_head=1)
+        if weight_shapes(four) != weight_shapes(one):
+            return
+        one.load_state_dict(dict(four.named_parameters()), strict=False)  # the weights only, no buffers
+        x = features(B, BLOCK, D)
+        assert not same(one(x), four(x), atol=1e-4), "n_head has no effect on the output"
 
     def test_built_from_primitives(self):
         make_attention()(features(1, 2, D))  # an unimplemented file must not pass this check
@@ -309,6 +358,46 @@ class TestBlock:
     def test_dropout_is_active_in_train_mode_only(self):
         assert_dropout_only_in_train_mode(make_block(dropout=0.5), features(B, BLOCK, D))
 
+    @torch.no_grad()
+    def test_runs_attention_then_the_mlp(self, monkeypatch):
+        """CausalSelfAttention runs once, then MLP once, and the MLP works on the attention's result.
+
+        The test watches the forward methods of model.py's CausalSelfAttention
+        and MLP classes, so the block has to be built from those two.
+        """
+        block = scramble(make_block())
+        x, nudge = features(B, BLOCK, D), features(B, BLOCK, D, seed=7)
+        calls, mlp_outputs, state = [], [], {"nudge": False}
+
+        def after_attention(module, output):
+            calls.append("attention")
+            return output + nudge if state["nudge"] else output
+
+        def after_mlp(module, output):
+            calls.append("mlp")
+            mlp_outputs.append(output)
+            return output
+
+        watch_forward(monkeypatch, CausalSelfAttention, after_attention)
+        watch_forward(monkeypatch, MLP, after_mlp)
+        block(x)
+        assert calls == ["attention", "mlp"], "expected one CausalSelfAttention call, then one MLP call"
+        state["nudge"] = True
+        block(x)
+        before, after = mlp_outputs
+        assert not same(before, after, atol=1e-4), "a change to the attention's output did not reach the MLP"
+
+    @torch.no_grad()
+    def test_pre_layernorm_residual(self):
+        """Adding one number to all C features of a position adds that number to the output there.
+
+        A pre-LayerNorm residual block has this property. Post-LayerNorm, a
+        missing LayerNorm or a missing residual connection breaks it.
+        """
+        block = scramble(make_block())
+        x, shift = features(B, BLOCK, D), features(B, BLOCK, 1, seed=7)
+        assert same(block(x + shift), block(x) + shift, atol=1e-4)
+
 
 # --- 6. GPT -------------------------------------------------------------------------------------
 
@@ -362,6 +451,51 @@ class TestGPT:
 
     def test_dropout_is_active_in_train_mode_only(self):
         assert_dropout_only_in_train_mode(make_gpt(dropout=0.5), tokens(B, BLOCK))
+
+    @pytest.mark.parametrize("n_layer", [1, 3])
+    @torch.no_grad()
+    def test_runs_n_layer_blocks(self, monkeypatch, n_layer):
+        """The model holds n_layer Blocks, and one forward pass runs each of them once."""
+        model = make_gpt(n_layer=n_layer)
+        called = []
+
+        def record(module, output):
+            called.append(module)
+            return output
+
+        watch_forward(monkeypatch, Block, record)
+        model(tokens(B, BLOCK))
+        assert len(called) == n_layer, f"one forward pass ran a Block {len(called)} times"
+        assert len({id(module) for module in called}) == n_layer, "the same Block ran more than once"
+        assert sum(isinstance(module, Block) for module in model.modules()) == n_layer
+
+    @torch.no_grad()
+    def test_final_layernorm(self, monkeypatch):
+        """Adding one number to all C features of a position after the last Block leaves the logits unchanged.
+
+        That is the case when a LayerNorm sits between the last Block and the LM head.
+        """
+        model = scramble(make_gpt())
+        x, shift = tokens(B, BLOCK), features(B, BLOCK, 1, seed=7)
+        state = {"calls": 0, "shift_at": 0}
+
+        def shift_one_call(module, output):
+            state["calls"] += 1
+            return output + shift if state["calls"] == state["shift_at"] else output
+
+        watch_forward(monkeypatch, Block, shift_one_call)
+        expected = model(x)  # nothing is shifted yet: this pass only counts the Block calls
+        assert state["calls"] > 0, "the forward pass ran no Block"
+        state.update(shift_at=state["calls"], calls=0)
+        assert same(model(x), expected, atol=1e-4)
+
+    def test_position_embeddings_are_learned(self):
+        """One learned vector of width d_model per position.
+
+        So a model that accepts 5 more positions has 5 * d_model more trainable parameters.
+        """
+        extra = n_trainable(make_gpt(block_size=BLOCK + 5)) - n_trainable(make_gpt())
+        assert extra == 5 * D
 
     @torch.no_grad()
     def test_initial_loss_is_close_to_ln_vocab(self):
