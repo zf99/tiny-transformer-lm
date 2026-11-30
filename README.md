@@ -108,32 +108,45 @@ component: `TestLmLoss`, `TestBigramLM`, `TestCausalSelfAttention`, `TestMLP`,
 `.venv/bin/pytest tests/test_model.py::TestGPT`). It checks shapes, locality of
 the bigram model, causality with a negative control, that context and position
 are actually used, batch independence, prefix consistency, dropout in train mode
-only, the initial loss, overfitting one batch, TorchScript parity, and that
-attention is built from primitives. It also checks the structure the contract
-names: the embedding width of the bigram model, that the number of heads has an
-effect, the pre-LayerNorm residual layout of a block and that its MLP works on
-the attention's result, the number of blocks, the learned position embeddings
-and the final LayerNorm. Some of these tests watch `model.py`'s own classes
-while they run, so `Block` has to be built from `CausalSelfAttention` and `MLP`,
-and `GPT` from `Block`. `tests/test_harness.py` covers the data pipeline,
-baselines, evaluation, calibration and export, using stand-ins instead of the
-real model.
+only and none at rate 0, the initial loss, overfitting one batch, TorchScript
+parity, and that attention is built from primitives. It also checks the
+structure the contract names:
 
-**What a green run does not show.** No test verifies these parts of the
-contract in `model.py`'s docstrings. They have to be checked by reading the
-code:
+- `BigramLM`: an embedding of width `d_model`, then a linear head.
+- `CausalSelfAttention`: the dot products are divided by the square root of the
+  head width and go through a softmax, with and without the mask. Queries, keys,
+  values and the output projection have weights of their own, and all of them
+  are used. The number of heads has an effect.
+- `MLP`: the hidden layer is four times as wide, with GELU between the two
+  layers.
+- `Block`: attention first, then the MLP on its result. Both results are added
+  to the stream, each sub-layer reads the stream through a LayerNorm, and both
+  are built with the block's own arguments.
+- `GPT`: `n_layer` blocks built with the model's arguments, learned position
+  embeddings, a final LayerNorm, and a linear head that reads nothing but the
+  last block's output. Every parameter takes part in the forward pass.
 
-- `CausalSelfAttention`: what a head computes. The tests cover the shape, which
-  positions an output can see, dropout, the ban on ready-made attention layers
-  and that `n_head` has an effect. They do not check that the dot products are
-  scaled, nor, if the weights are organised per head, that every head is run.
-- `MLP`: that the non-linearity is GELU. The tests only require that there is
-  one.
-- `BigramLM` and `GPT`: that the LM head is linear.
+Some of these tests set the weights to known values or watch `model.py`'s own
+classes while they run, so `Block` has to be built from `CausalSelfAttention`
+and `MLP`, and `GPT` from `Block`. `tests/test_harness.py` covers the data
+pipeline, baselines, evaluation, calibration and export, using stand-ins instead
+of the real model.
 
-Deliberately wrong models confirmed the first two points: with unscaled dot
-products, with only one of several per-head weight sets in use, or with ReLU in
-the MLP, every test still passes.
+**What a green run does not show.** The model tests were run against 60
+deliberately wrong versions of `model.py`, each with one mistake, and against 23
+correct ones written in different styles. None of those files is in this
+repository. The correct ones pass. Of the wrong ones, 57 fail at least one test
+and three pass every test:
+
+- Attention heads that do not attend independently of each other, for example
+  when the scaled dot products are averaged over the heads.
+- Dot products that are not scaled, if the attention keeps its weights in
+  tensors with more than two dimensions (say, one stacked tensor for all heads).
+  The two tests that would notice cannot set such weights and are skipped.
+- A block whose two sub-layers share one LayerNorm instead of having one each.
+
+Other mistakes may get through as well. A green run is strong evidence, not a
+proof.
 
 The accelerator test (the model on MPS or CUDA) is skipped on a machine that has
 neither.
