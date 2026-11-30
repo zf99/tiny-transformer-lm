@@ -117,6 +117,26 @@ attention is built from primitives. `tests/test_harness.py` covers the data
 pipeline, baselines, evaluation, calibration and export, using stand-ins instead
 of the real model.
 
+**What a green run does not show.** The model tests look at the model from
+outside: shapes, which inputs an output may depend on, dropout, loss values,
+whether training works, export parity. They do not look at how a module is
+built, so no test verifies these parts of the contract in `model.py`'s
+docstrings. They have to be checked by reading the code:
+
+- `BigramLM`: the width of the token embedding (`d_model`).
+- `CausalSelfAttention`: that it is multi-head scaled dot-product attention with
+  `n_head` heads. The tests cover its shape, which positions an output can see,
+  dropout and the ban on ready-made attention layers, nothing else.
+- `MLP`: that the non-linearity is GELU. The tests only require that there is
+  one.
+- `Block`: the LayerNorms and their placement (pre-LayerNorm), the residual
+  connections, and the order of the two sub-layers.
+- `GPT`: the number of blocks (`n_layer`), that the position embeddings are
+  learned, and the final LayerNorm.
+
+The accelerator test (the model on MPS or CUDA) is skipped on a machine that has
+neither.
+
 ## Results
 
 Placeholders: run `make all` (and `make train eval MODEL=bigram` for the bigram

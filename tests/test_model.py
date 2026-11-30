@@ -13,6 +13,30 @@ implementation:
 
 Everything runs on the CPU and, unless a test says otherwise, in eval mode. One
 GPT test additionally moves the model to MPS or CUDA where such a device exists.
+
+What a green run does not show
+    These tests look at the model from outside: shapes, which inputs an output
+    may depend on, dropout, loss values, whether training works, export parity.
+    They do not look at how a module is built, so no test in this file verifies
+    the following parts of the contract. For these, compare your code with the
+    docstrings in model.py:
+
+    * BigramLM: the width of the token embedding (`d_model`).
+    * CausalSelfAttention: that it is multi-head scaled dot-product attention
+      with `n_head` heads. The tests cover its shape, which positions an output
+      can see, dropout and the ban on ready-made attention layers, nothing else.
+    * MLP: that the non-linearity is GELU. The tests only require that there is
+      one.
+    * Block: the LayerNorms and their placement (pre-LayerNorm), the residual
+      connections, and the order of the two sub-layers.
+    * GPT: the number of Blocks (`n_layer`), that the position embeddings are
+      learned, and the final LayerNorm.
+
+    A mistake in one of these may still surface indirectly, for example in the
+    overfit test, but do not count on it.
+
+    The accelerator test is skipped on a machine without MPS or CUDA. A green
+    run there says nothing about the `.to(device)` rule.
 """
 
 import math
